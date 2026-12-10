@@ -43,6 +43,62 @@ async function readSettingsText(electronApp: ElectronApplication): Promise<strin
   }, settingsUrlFragments)
 }
 
+/**
+ * 读取主搜索窗口的可见性。
+ * @param electronApp 当前隔离 Electron 应用实例。
+ * @returns 主搜索窗口当前是否可见。
+ */
+async function readMainWindowVisible(electronApp: ElectronApplication): Promise<boolean> {
+  return await electronApp.evaluate(({ BrowserWindow }) => {
+    const mainWindow = BrowserWindow.getAllWindows().find(
+      (window) => window.getTitle() === 'ZTools'
+    )
+    if (!mainWindow) throw new Error('未找到 ZTools 主窗口')
+    return mainWindow.isVisible()
+  })
+}
+
+/**
+ * 记录主窗口向渲染层发送分离相关事件时的自身可见性，用于校验隐藏先于状态复位。
+ * @param electronApp 当前隔离 Electron 应用实例。
+ * @returns 无返回值。
+ */
+async function installDetachOrderProbe(electronApp: ElectronApplication): Promise<void> {
+  await electronApp.evaluate(({ BrowserWindow }) => {
+    const mainWindow = BrowserWindow.getAllWindows().find(
+      (window) => window.getTitle() === 'ZTools'
+    )
+    if (!mainWindow) throw new Error('未找到 ZTools 主窗口')
+    const probeState = globalThis as typeof globalThis & {
+      __ztoolsDetachProbe?: Array<{ channel: string; mainWindowVisible: boolean }>
+    }
+    const records = (probeState.__ztoolsDetachProbe = [])
+    const originalSend = mainWindow.webContents.send.bind(mainWindow.webContents)
+    mainWindow.webContents.send = (channel: string, ...args: unknown[]): void => {
+      if (channel === 'plugin-closed' || channel === 'back-to-search') {
+        records.push({ channel, mainWindowVisible: mainWindow.isVisible() })
+      }
+      originalSend(channel, ...args)
+    }
+  })
+}
+
+/**
+ * 读取分离顺序探针记录的事件。
+ * @param electronApp 当前隔离 Electron 应用实例。
+ * @returns 已发送事件及其发送瞬间的主窗口可见性。
+ */
+async function readDetachOrderProbe(
+  electronApp: ElectronApplication
+): Promise<Array<{ channel: string; mainWindowVisible: boolean }>> {
+  return await electronApp.evaluate(() => {
+    const probeState = globalThis as typeof globalThis & {
+      __ztoolsDetachProbe?: Array<{ channel: string; mainWindowVisible: boolean }>
+    }
+    return probeState.__ztoolsDetachProbe ?? []
+  })
+}
+
 test('分离窗口提供可关闭的自定义窗口控制按钮', async ({ browserName: _browserName }, testInfo) => {
   // macOS 使用系统原生交通灯，只有 Windows 与 Linux 绘制自定义控制按钮。
   test.skip(process.platform === 'darwin', 'macOS 分离窗口使用系统交通灯，不渲染自定义按钮')
@@ -72,6 +128,7 @@ test('分离窗口提供可关闭的自定义窗口控制按钮', async ({ brows
       .toContain('紧凑顶部栏')
 
     // 分离插件并等待独立标题栏窗口出现。
+    await installDetachOrderProbe(electronApp)
     expect(await page.evaluate(() => window.ztools.detachPlugin())).toMatchObject({
       success: true
     })
@@ -86,6 +143,14 @@ test('分离窗口提供可关闭的自定义窗口控制按钮', async ({ brows
       .windows()
       .find((candidate) => candidate.url().includes('detached-titlebar.html'))
     expect(detachedPage).toBeDefined()
+
+    // 分离成功后主窗口必须立刻隐藏，避免快捷栏先绘制再被失焦收起。
+    await expect.poll(() => readMainWindowVisible(electronApp!)).toBe(false)
+    // 复位渲染层的事件必须在隐藏之后发出，否则主窗口会先画出搜索快捷栏。
+    const detachOrder = await readDetachOrderProbe(electronApp)
+    expect(detachOrder.filter((record) => record.channel === 'plugin-closed')).toHaveLength(1)
+    expect(detachOrder.filter((record) => record.channel === 'back-to-search')).toHaveLength(1)
+    expect(detachOrder.every((record) => record.mainWindowVisible === false)).toBe(true)
 
     const detachedTitlebar = detachedPage!.locator('.titlebar')
     await expect(detachedTitlebar).toBeVisible()

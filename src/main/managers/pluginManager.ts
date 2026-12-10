@@ -2135,7 +2135,9 @@ export class PluginManager extends MainWindowClient {
       }
 
       // 从主窗口中移除插件视图
-      this.mainWindow.contentView.removeChildView(this.pluginView)
+      const detachedView = this.pluginView
+      const mainWindow = this.mainWindow
+      mainWindow.contentView.removeChildView(detachedView)
 
       // 从缓存中移除
       const index = this.pluginViews.findIndex((v) => v.path === this.currentPluginPath)
@@ -2143,14 +2145,22 @@ export class PluginManager extends MainWindowClient {
         this.pluginViews.splice(index, 1)
       }
 
-      // 通知渲染进程插件已关闭
-      this.mainWindow.webContents.send('plugin-closed')
-      windowManager.notifyBackToSearch()
-
-      // 清空当前引用
+      // 先清空当前引用，之后隐藏主窗口时不会把已迁移的插件当成运行中的插件再次退出。
       this.pluginView = null
       this.currentPluginPath = null
       this.releaseMainWindowLaunch()
+
+      // 当场隐藏承载快捷栏的主窗口，且不恢复隐藏前的前台窗口，把焦点留给独立窗口。
+      // 交给失焦隐藏会让渲染层先切回搜索并绘制快捷栏，然后才被收起。
+      if (mainWindow.isVisible()) {
+        windowManager.hideWindow(false)
+      }
+
+      // 隐藏后仍要复位渲染层状态，否则下次唤起主窗口会停留在插件占位视图。
+      if (!mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('plugin-closed')
+        windowManager.notifyBackToSearch()
+      }
 
       console.log('[Plugin] 插件已分离到独立窗口:', {
         pluginName: cached.name
