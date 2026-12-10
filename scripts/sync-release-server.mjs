@@ -89,6 +89,22 @@ function selectMetadataFile(metadata, suffix) {
 }
 
 /**
+ * 读取可选的 macOS 更新元数据。
+ * @returns {Record<string, any> | null} 元数据内容；未配置或文件不存在时返回 null。
+ */
+function readOptionalMacMetadata() {
+  const metadataPath = String(process.env.MAC_UPDATE_METADATA || '').trim()
+  if (!metadataPath) return null
+  try {
+    return readUpdateMetadata(metadataPath)
+  } catch (error) {
+    // 发布流程可能只构建 Windows 与 Linux，缺少 macOS 产物时不应中断同步。
+    console.warn(`跳过 macOS 资源同步: ${error instanceof Error ? error.message : error}`)
+    return null
+  }
+}
+
+/**
  * 将当前 GitHub Release 和更新元数据同步到 ZTools 服务端。
  * @returns {Promise<void>} 同步完成后结束的 Promise。
  * @throws {Error} 元数据、GitHub Release 或服务端请求无效时抛出错误。
@@ -103,14 +119,21 @@ async function main() {
   const windowsMetadata = readUpdateMetadata(
     process.env.WINDOWS_UPDATE_METADATA || 'dist/release/latest.yml'
   )
-  const macMetadata = readUpdateMetadata(
-    process.env.MAC_UPDATE_METADATA || 'dist/release/latest-mac.yml'
-  )
+  const macMetadata = readOptionalMacMetadata()
   const release = await fetchGitHubRelease(repository, tag, githubToken)
   const windowsFile = (windowsMetadata.files || []).find((file) =>
     String(file?.url || '').endsWith('-setup.exe')
   )
   if (!windowsFile) throw new Error('Windows 更新元数据缺少 NSIS 安装包')
+
+  const artifacts = [toArtifact(release, windowsFile, 'windows-x64-installer')]
+  // 仅在实际构建了 macOS 时才同步双架构资源。
+  if (macMetadata) {
+    artifacts.push(
+      toArtifact(release, selectMetadataFile(macMetadata, '-x64.zip'), 'macos-x64'),
+      toArtifact(release, selectMetadataFile(macMetadata, '-arm64.zip'), 'macos-arm64')
+    )
+  }
 
   const payload = {
     providerReleaseId: release.id,
@@ -120,11 +143,7 @@ async function main() {
     releaseUrl: release.html_url,
     publishedAt: release.published_at,
     prerelease: Boolean(release.prerelease),
-    artifacts: [
-      toArtifact(release, windowsFile, 'windows-x64-installer'),
-      toArtifact(release, selectMetadataFile(macMetadata, '-x64.zip'), 'macos-x64'),
-      toArtifact(release, selectMetadataFile(macMetadata, '-arm64.zip'), 'macos-arm64')
-    ]
+    artifacts
   }
 
   const response = await fetch(`${serverURL}/api/third-party/app-releases`, {

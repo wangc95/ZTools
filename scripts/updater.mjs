@@ -69,8 +69,9 @@ if (macX64MetadataPath || macArm64MetadataPath) {
   const macOutputPath = path.join(metadataOutputDir, 'latest-mac.yml')
   writeUpdateMetadata(macOutputPath, macMetadata)
   console.log(`✅ 已生成 ${macOutputPath}`)
-} else if (requireUpdateMetadata) {
-  throw new Error('缺少 macOS 双架构更新元数据路径')
+} else {
+  // 发布流程当前不构建 macOS 产物，缺少双架构元数据属于预期情况。
+  console.log('ℹ️ 未提供 macOS 更新元数据，跳过 latest-mac.yml')
 }
 
 writeFileSync('changelog.md', updatedChangelog)

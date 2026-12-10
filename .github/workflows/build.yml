@@ -36,27 +36,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS x64 (Intel, available until Aug 2027)
-          - os: macos-15-intel
-            arch: x64
-            build_cmd: pnpm run build:mac:x64
-            # electron-builder expects the certificate subject without its type prefix.
-            signing_identity: 'Zhengzhou Zhongsen Yunke Information Technology Co., Ltd. (4S4HH8375U)'
-          # macOS ARM64 (Apple Silicon)
-          - os: macos-15
-            arch: arm64
-            build_cmd: pnpm run build:mac:arm64
-            signing_identity: 'Zhengzhou Zhongsen Yunke Information Technology Co., Ltd. (4S4HH8375U)'
           # Windows x64
           - os: windows-latest
             arch: x64
             build_cmd: pnpm run build:win
-            signing_identity: ''
           # Linux x64 (AppImage + deb + rpm)
           - os: ubuntu-latest
             arch: x64
             build_cmd: pnpm run build:linux:x64
-            signing_identity: ''
 
     steps:
       - name: Check out git repository
@@ -126,85 +113,10 @@ jobs:
         # electron-builder 的 rpm 目标依赖系统 rpmbuild，缺失时整条打包命令会失败。
         run: sudo apt-get update && sudo apt-get install -y rpm
 
-      - name: Prepare App Store Connect API key
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-        run: |
-          # 未配置公证凭据时跳过准备步骤，electron-builder 会自动跳过签名与公证，
-          # 产物只保证可用（用户需手动绕过 Gatekeeper），不影响打包流程。
-          if [ -z "$APPLE_API_KEY_BASE64" ]; then
-            echo "未配置 APPLE_API_KEY，跳过公证凭据准备"
-            exit 0
-          fi
-
-          key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
-
-          # Decode the secret only into the ephemeral runner workspace.
-          node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], Buffer.from(process.env.APPLE_API_KEY_BASE64, "base64"))' "$key_path"
-
-          test -s "$key_path"
-          grep -q 'BEGIN PRIVATE KEY' "$key_path"
-          chmod 600 "$key_path"
-          echo "APPLE_API_KEY=$key_path" >> "$GITHUB_ENV"
-
-      # 统一构建命令
       - name: Build and Package
         shell: bash
-        env:
-          # 证书与公证凭据以原始值传入，是否启用由下方脚本判断。
-          SECRET_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          SECRET_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-          SIGNING_IDENTITY: ${{ matrix.signing_identity }}
-          SECRET_APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          SECRET_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          # CSC_LINK 为空字符串时 electron-builder 仍会当作有效值处理：
-          # 它把空串解析成项目目录，再按证书文件读取，报 "‹项目目录› not a file"。
-          # 因此未配置证书时必须让这些变量保持未定义，而不是赋空值。
-          if [ -z "$SECRET_CSC_LINK" ]; then
-            echo "未配置 MAC_CSC_LINK，跳过签名相关环境变量"
-          else
-            export CSC_LINK="$SECRET_CSC_LINK"
-            export CSC_KEY_PASSWORD="$SECRET_CSC_KEY_PASSWORD"
-            export CSC_NAME="$SIGNING_IDENTITY"
-          fi
-
-          # 公证凭据同样按存在与否注入，避免空值触发 electron-builder 校验。
-          if [ -n "$SECRET_APPLE_API_KEY_ID" ] && [ -n "$SECRET_APPLE_API_ISSUER" ]; then
-            export APPLE_API_KEY_ID="$SECRET_APPLE_API_KEY_ID"
-            export APPLE_API_ISSUER="$SECRET_APPLE_API_ISSUER"
-            export APPLE_TEAM_ID="$SECRET_APPLE_TEAM_ID"
-          fi
-
           ${{ matrix.build_cmd }}
-
-      - name: Verify macOS signature and notarization
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          SECRET_APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY }}
-          SECRET_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-        run: |
-          app_path="$(find dist -maxdepth 3 -type d -name '*.app' -print -quit)"
-          if [ -z "$app_path" ]; then
-            echo 'No macOS app bundle found in dist/' >&2
-            exit 1
-          fi
-
-          # 未配置签名证书或公证凭据时产物必然未签名，跳过校验以免误报失败。
-          if [ -z "$SECRET_CSC_LINK" ] || [ -z "$SECRET_APPLE_API_KEY_BASE64" ]; then
-            echo "未配置签名或公证凭据，跳过签名校验（产物未签名）"
-            exit 0
-          fi
-
-          # Verify the complete nested bundle before artifacts are uploaded.
-          codesign --verify --deep --strict --verbose=2 "$app_path"
-          xcrun stapler validate "$app_path"
-          spctl --assess --type execute --verbose=4 "$app_path"
 
       # 上传平台产物（只上传指定文件类型）
       - name: Upload build artifacts
@@ -213,8 +125,6 @@ jobs:
           name: artifact-${{ matrix.os }}-${{ matrix.arch }}
           path: |
             dist/*.exe
-            dist/*.dmg
-            dist/*.zip
             dist/*.AppImage
             dist/*.deb
             dist/*.rpm
@@ -283,18 +193,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download macOS x64 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: artifact-macos-15-intel-x64
-          path: dist/mac-x64
-
-      - name: Download macOS ARM64 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: artifact-macos-15-arm64
-          path: dist/mac-arm64
-
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
@@ -307,13 +205,11 @@ jobs:
           name: artifact-ubuntu-latest-x64
           path: dist/linux
 
-      # 合并 macOS 双架构元数据，并规范化 Windows 与 macOS 的更新清单。
+      # 规范化 Windows 更新清单，并补齐下载地址。
       - name: Generate update info
         env:
           RELEASE_VERSION: ${{ steps.release_meta.outputs.version }}
           WINDOWS_UPDATE_METADATA: dist/windows/latest.yml
-          MAC_X64_UPDATE_METADATA: dist/mac-x64/latest-mac.yml
-          MAC_ARM64_UPDATE_METADATA: dist/mac-arm64/latest-mac.yml
           UPDATE_METADATA_OUTPUT_DIR: dist/release
           REQUIRE_UPDATE_METADATA: 'true'
         run: pnpm updater
@@ -334,12 +230,6 @@ jobs:
             dist/windows/*.exe
             dist/windows/*.zip
             dist/windows/*.blockmap
-            dist/mac-x64/*.dmg
-            dist/mac-x64/*.zip
-            dist/mac-x64/*.blockmap
-            dist/mac-arm64/*.dmg
-            dist/mac-arm64/*.zip
-            dist/mac-arm64/*.blockmap
             dist/linux/*.AppImage
             dist/linux/*.deb
             dist/linux/*.rpm
@@ -357,5 +247,4 @@ jobs:
           ZTOOLS_RELEASE_SYNC_TOKEN: ${{ secrets.ZTOOLS_RELEASE_SYNC_TOKEN }}
           ZTOOLS_RELEASE_SYNC_URL: https://z-tools.top
           WINDOWS_UPDATE_METADATA: dist/release/latest.yml
-          MAC_UPDATE_METADATA: dist/release/latest-mac.yml
         run: node scripts/sync-release-server.mjs
